@@ -1,0 +1,119 @@
+name: Build
+
+# Builds the archives from versions.env. A pull request builds and tests them; a
+# manual run can also publish them. Publishing never replaces an existing archive.
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the archives once every platform has built
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install nasm meson ninja pkgconf
+      - run: scripts/build-macos.sh ${{ matrix.arch }}
+      # A tar, because artifacts drop symlinks and file modes.
+      - run: tar cf stage.tar -C work/stage macos-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage-macos-${{ matrix.arch }}
+          path: stage.tar
+          retention-days: 3
+
+  package-macos:
+    needs: macos
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: stage-macos-*
+          path: in
+      - run: |
+          mkdir -p work/stage
+          for t in in/*/stage.tar; do tar xf "$t" -C work/stage; done
+          scripts/package.sh macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-macos
+          path: dist/*
+          compression-level: 0
+          retention-days: 14
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Native meson and ninja
+        shell: pwsh
+        run: pip install meson==1.9.1 ninja==1.13.0
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: make diffutils patch tar xz mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-pkgconf
+      - run: scripts/build-windows.sh
+      - run: scripts/package.sh windows
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: archive-windows
+          path: dist/*
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: [package-macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Upload
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          cd dist
+          sha256sum -c ./*.sha256
+          for f in *.tar.xz; do
+            aws s3api put-object --endpoint-url "$ENDPOINT" --bucket "$BUCKET" \
+              --key "aceffmpeg/$f" --body "$f" --content-type application/x-xz --if-none-match '*'
+          done
+          cat ./*.sha256 | tee -a "$GITHUB_STEP_SUMMARY"
